@@ -1,56 +1,88 @@
-"""Toy FastAPI service for the Module 11 Core Skills Drill.
+"""Toy FastAPI service for the Module 11 Core Skills Drill."""
 
-Two endpoints (POST /echo, GET /sum) on an in-memory app. Your job:
+import contextvars
+import json
+import logging
+import time
+import uuid
 
-  1. Declare three Prometheus metrics at module scope (requests_total,
-     request_latency_seconds, inflight_requests).
-  2. Implement three ASGI middlewares (RequestId, StructuredLogging, Metrics)
-     and add them to the app in the correct order.
-  3. Mount /metrics via prometheus_client.make_asgi_app().
-
-The published Drill page is the canonical task list. The autograder verifies
-the metrics surface, header behavior, and a JSON log line is emitted.
-"""
-
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import BaseModel
+from prometheus_client import Counter, Gauge, Histogram, make_asgi_app
+from starlette.middleware.base import BaseHTTPMiddleware
 
-# TODO: import Counter, Gauge, Histogram, make_asgi_app from prometheus_client.
+# --- Metrics (module scope) --------------------------------------------------
 
-# TODO: import uuid, json, logging, time, contextvars as you need them.
+requests_total = Counter(
+    "requests_total",
+    "Total HTTP requests",
+    ["path", "status"],
+)
+
+request_latency_seconds = Histogram(
+    "request_latency_seconds",
+    "Request latency in seconds",
+    ["path"],
+    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+)
+
+inflight_requests = Gauge(
+    "inflight_requests",
+    "In-flight requests",
+)
+
+# --- ContextVar for request ID -----------------------------------------------
+
+request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "request_id_var", default=""
+)
+
+# --- Middlewares -------------------------------------------------------------
+
+class RequestIdMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        rid = uuid.uuid4().hex
+        request_id_var.set(rid)
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = rid
+        return response
 
 
-# TODO: declare requests_total Counter (labels: path, status) at module scope.
-# TODO: declare request_latency_seconds Histogram at module scope.
-#       Labels: ["path"]. Use this explicit bucket sequence
-#       (do NOT use prometheus_client.Histogram's DEFAULT_BUCKETS --
-#       the published Drill guide pins these exact values):
-#         buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
-# TODO: declare inflight_requests Gauge (no labels) at module scope.
+class StructuredLoggingMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        start = time.perf_counter()
+        response = await call_next(request)
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        log_record = {
+            "ts": time.time(),
+            "level": "INFO",
+            "request_id": request_id_var.get(),
+            "path": request.url.path,
+            "status": response.status_code,
+            "latency_ms": round(elapsed_ms, 3),
+        }
+        logging.getLogger("app").info(json.dumps(log_record))
+        return response
 
 
-# TODO: declare a module-level ContextVar named request_id_var (default "").
+class MetricsMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        if request.url.path.startswith("/metrics"):
+            return await call_next(request)
+        inflight_requests.inc()
+        start = time.perf_counter()
+        try:
+            response = await call_next(request)
+        finally:
+            elapsed = time.perf_counter() - start
+            inflight_requests.dec()
+        path = request.url.path
+        requests_total.labels(path=path, status=str(response.status_code)).inc()
+        request_latency_seconds.labels(path=path).observe(elapsed)
+        return response
 
 
-# TODO: implement RequestIdMiddleware.
-#   - On entry: generate uuid4().hex and store it in request_id_var.
-#   - On response: set the X-Request-ID header.
-
-
-# TODO: implement StructuredLoggingMiddleware.
-#   - Time the request.
-#   - Emit one JSON line at INFO level via the logging module with keys:
-#     ts, level, request_id, path, status, latency_ms.
-#   - Do NOT use print(...).
-
-
-# TODO: implement MetricsMiddleware.
-#   - On entry: increment inflight_requests.
-#   - Time the handler.
-#   - On exit (try/finally): decrement inflight_requests, increment
-#     requests_total.labels(path=..., status=...).inc(),
-#     call request_latency_seconds.labels(path=...).observe(elapsed).
-
+# --- App --------------------------------------------------------------------
 
 class EchoRequest(BaseModel):
     message: str
@@ -58,18 +90,19 @@ class EchoRequest(BaseModel):
 
 app = FastAPI(title="M11 Drill — Toy FastAPI Service")
 
+# Order: last add_middleware = outermost at runtime.
+# We want: RequestId (outer) → StructuredLogging → Metrics (inner)
+app.add_middleware(MetricsMiddleware)
+app.add_middleware(StructuredLoggingMiddleware)
+app.add_middleware(RequestIdMiddleware)
 
-# TODO: wire the three middlewares onto `app` in the correct order.
-#       Last add_middleware is outermost (request-id outer, metrics inner).
-
-
-# TODO: mount /metrics on `app` using make_asgi_app().
+# Mount /metrics
+app.mount("/metrics", make_asgi_app())
 
 
 # ---------------------------------------------------------------------------
-# Endpoints (do not modify — these are what the autograder hits with traffic).
+# Endpoints (do not modify)
 # ---------------------------------------------------------------------------
-
 
 @app.post("/echo")
 def echo(req: EchoRequest):
